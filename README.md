@@ -1,0 +1,125 @@
+# Distributed OCR Pipeline (CSC611M MCO2)
+
+Extends the parallel OCR pipeline into a distributed system:
+one **master node** and two or more **worker nodes** on separate machines
+that talk only over TCP. Nodes share no memory and no storage. Instead, image bytes and OCR text
+travel over the network.
+
+| File | Role |
+|---|---|
+| `master.py` | Master node: owns the images, tracks task state, reassigns work from failed nodes, writes results |
+| `worker.py` | Worker node: runs `n_workers` OCR processes (preprocessing + Tesseract inference) |
+| `common.py` | Config loader and the length-prefixed JSON wire protocol |
+| `master_config.txt` / `worker_config.txt` | Startup configuration |
+| `deploy/` | Proxmox deployment guide and setup scripts for the master and worker VMs |
+
+## Architecture
+
+```
+TODO
+```
+
+**Master.** Lists the images in `image_dir` and puts them all in *pending*. For every worker
+node that connects, it starts a handler thread. Each node advertises a number of *slots*
+(`2 × n_workers`: one image being processed plus one queued per process). 
+The master sends an image — its raw file bytes, base64 in JSON — whenever a node has a free slot, 
+it to *in progress*. Each `RESULT` moves an image to *completed* and frees a slot. 
+When all images are completed, the master sends `SHUTDOWN` to every node, 
+writes `distributed_ocr_results.csv`, prints the timing, the per-node split and the character recall 
+(if `labels.txt` is in `image_dir`), and exits.
+
+**Worker node.** Connects to the master (retrying while the master starts), starts
+`n_workers` processes with `multiprocessing`, and runs three threads: one receives tasks
+into a local queue, one forwards results back, one sends a heartbeat every 2 s. Each process
+does the same core pipeline: flatten transparency → grayscale → autocontrast → median filter →
+Tesseract → keep letters only.
+
+### Fault tolerance
+
+A node is declared failed, and its in-progress images go back to the **front** of pending
+to be sent to the remaining nodes, when:
+
+1. **its connection drops** (crash, killed process, closed socket) — detected immediately;
+2. **it goes silent** for 10 s (`HEARTBEAT_TIMEOUT`) — catches hung machines and network
+   partitions where the socket stays open;
+3. **it holds one image longer than 60 s** (`TASK_LEASE`) — catches a stuck OCR process on an
+   otherwise healthy node (only that image is reassigned).
+
+If a slow node's result arrives after its image was already reassigned, the first result
+wins and the duplicate is ignored, to ensure every image appears exactly once in the output. New
+nodes may join at any time, including mid-run. If every worker node dies, the master keeps
+waiting until a new one connects.
+
+### Protocol
+
+Each message is `[4-byte big-endian length][UTF-8 JSON]` (see `common.py`). JSON is used
+because unpickling network data can execute arbitrary code.
+
+| Direction | Message | Fields |
+|---|---|---|
+| worker → master | `HELLO` | `node`, `n_workers`, `slots` |
+| worker → master | `RESULT` | `filename`, `text`, `proc_ms`, `pid` |
+| worker → master | `HEARTBEAT` | — |
+| master → worker | `WELCOME` | `node_id` |
+| master → worker | `TASK` | `filename`, `data` (base64 image bytes) |
+| master → worker | `SHUTDOWN` | — |
+
+Only the Python standard library is used for networking, concurrency and synchronization
+(`socket`, `threading`, `multiprocessing`, `json`). Pillow and pytesseract are used for
+image preprocessing and OCR on the workers; the master needs nothing outside the standard
+library.
+
+**Master machine** — holds the dataset. `master_config.txt`:
+```
+image_dir=dataset/dataset
+port=5000
+```
+```
+python master.py
+```
+Allow inbound TCP on the port (e.g. Windows Firewall).
+
+**Each worker machine** — needs only `worker.py`, `common.py` and `worker_config.txt`
+(no dataset). Point `master_host` at the master's IP:
+```
+master_host=10.0.0.1
+master_port=5000
+n_workers=2
+```
+```
+python worker.py
+```
+Workers can start before or after the master; they retry for about a minute.
+
+## Testing fault tolerance
+
+`worker.py` can simulate a failure after sending N results:
+
+```
+python worker.py --fail-after 10 --fail-mode crash    # process dies, connection drops
+python worker.py --fail-after 10 --fail-mode freeze   # stays connected but goes silent
+python worker.py --delay 10                           # working includes a sleep so that you can manually disconnect machines
+```
+
+Example with one crashing node (local run, 100 images, 2 nodes × 2 processes):
+
+```
+[master] node#2 127.0.0.1:63836 lost: connection error: [WinError 10054] ...
+[master] reassigning 4 image(s) (node#2 failed): img0023.png, img0024.png, img0027.png, img0028.png
+[master] all images processed; sending SHUTDOWN to 1 node(s)
+
+Processed 100/100 images in 6.293 s
+Node failures: 1, images reassigned: 4
+Character recall: 832/838 = 99.28%
+Exact word matches: 92/100
+```
+
+In `freeze` mode, the master logs `lost: no heartbeat for 10s` and reassigns the same way.
+To break a node by hand instead (Ctrl+C, or disconnecting a VM's network), add `--delay 1`
+to the workers. Each image then takes an extra second, so a run lasts long enough.
+
+## Output
+
+`distributed_ocr_results.csv` — `id, filename, extracted_text, processing_time (ms), node, pid`,
+with `id` in completion order. On the provided 100-image dataset, the pipeline recognizes
+99.28% of ground-truth characters (well above the 50% requirement).
