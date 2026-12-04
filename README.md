@@ -10,6 +10,7 @@ travel over the network.
 | `master.py` | Master node: owns the images, tracks task state, reassigns work from failed nodes, writes results |
 | `worker.py` | Worker node: runs `n_workers` OCR processes (preprocessing + Tesseract inference) |
 | `common.py` | Config loader and the length-prefixed JSON wire protocol |
+| `evaluate.py` | Runs the master repeatedly with 1, 2, 3 workers and reports speedup and efficiency |
 | `master_config.txt` / `worker_config.txt` | Startup configuration |
 | `deploy/` | Proxmox deployment guide and setup scripts for the master and worker VMs |
 
@@ -150,6 +151,33 @@ Exact word matches: 92/100
 In `freeze` mode, the master logs `lost: no heartbeat for 10s` and reassigns the same way.
 To break a node by hand instead (Ctrl+C, or disconnecting a VM's network), add `--delay 1`
 to the workers. Each image then takes an extra second, so a run lasts long enough.
+
+## Evaluation (speedup and efficiency)
+
+`evaluate.py` runs the master repeatedly with 1, 2 and 3 worker nodes (by default 30 timed
+runs each, after 1 untimed warm-up run) and reports the mean time, speedup and efficiency.
+Run it on the master machine instead of `master.py`:
+```
+py evaluate.py                                   # python3 evaluate.py on Linux
+py evaluate.py --workers 1 2 3 --runs 30 --warmup 1
+```
+Start every worker node once with `--loop`, so it rejoins after each run:
+```
+.venv/bin/python worker.py --loop
+```
+All workers can be running from the start. For each worker count k, the master waits until k
+nodes have joined and turns the others away; they rejoin for a later run. When the evaluation
+ends, stop the workers with Ctrl+C.
+
+- **Time** of a run: from the moment the k-th node joins until the last result arrives.
+- **Speedup** S(k) = mean time with 1 node / mean time with k nodes.
+- **Efficiency** E(k) = S(k) / k (100% = perfect linear scaling).
+- Runs where a node failed, or where fewer than k nodes did work, are left out of the summary.
+- Output: `evaluation/runs.csv` (every run, written as it happens) and `evaluation/summary.csv`.
+
+With fewer than 3 nodes, whichever workers reconnect first do the run. If your worker machines
+differ in speed, start only k workers for each worker count instead (e.g. `--workers 1`, then
+`--workers 2`, ...); speedup is then relative to the first count in each call.
 
 ## Output
 

@@ -19,6 +19,8 @@ Failure testing (for demos): --fail-after N makes the node fail after returning 
     --fail-mode crash   kill the node outright (connection drops, master sees it at once)
     --fail-mode freeze  go silent but keep the socket open (master detects it by heartbeat timeout)
     --delay S sleeps S extra seconds per image so a run is slow enough to pull a VM's network manually.
+--loop keeps the node running after SHUTDOWN and rejoins for the master's next run
+(used by evaluate.py for repeated runs). Stop it with Ctrl+C.
 """
 
 import argparse
@@ -26,6 +28,7 @@ import base64
 import io
 import multiprocessing as mp
 import os
+import queue
 import re
 import signal
 import socket
@@ -82,7 +85,7 @@ def ocr_process(task_queue, result_queue, delay=0.0):
         item = task_queue.get()
         if item is None:
             break
-        filename, data = item
+        session, filename, data = item
         start = time.perf_counter()
         try:
             img = Image.open(io.BytesIO(data))
@@ -105,20 +108,24 @@ def ocr_process(task_queue, result_queue, delay=0.0):
         elapsed_ms = (time.perf_counter() - start) * 1000
         if delay:
             time.sleep(delay)
-        result_queue.put((filename, text, elapsed_ms, pid))
+        result_queue.put((session, filename, text, elapsed_ms, pid))
 
 
 # node
 
 class WorkerNode:
-    def __init__(self, host, port, n_workers, fail_after=None, fail_mode="crash", delay=0.0):
+    def __init__(self, host, port, n_workers, fail_after=None, fail_mode="crash", delay=0.0,
+                 loop=False):
         self.host = host
         self.port = port
         self.n_workers = n_workers
-        self.name = socket.gethostname()
+        self.hostname = socket.gethostname()
+        self.name = self.hostname
         self.fail_after = fail_after
         self.fail_mode = fail_mode
         self.delay = delay
+        self.loop = loop
+        self.session = 0             # which run (connection) the queued images belong to
 
         self.sock = None
         self.send_lock = threading.Lock()
@@ -129,6 +136,7 @@ class WorkerNode:
         self.processes = []
         self.forwarder = None
         self.done_count = 0
+        self.received = 0
 
     def send(self, msg):
         if self.frozen.is_set():
@@ -137,26 +145,32 @@ class WorkerNode:
             send_msg(self.sock, msg)
 
     def connect(self):
-        for attempt in range(1, CONNECT_RETRIES + 1):
+        attempt = 0
+        while True:
+            attempt += 1
             try:
                 sock = socket.create_connection((self.host, self.port), timeout=5)
                 sock.settimeout(None)
                 enable_keepalive(sock)
                 return sock
             except OSError as e:
-                log(self.name, f"cannot reach master {self.host}:{self.port} ({e}); "
-                               f"retry {attempt}/{CONNECT_RETRIES}")
+                if not self.loop:
+                    log(self.name, f"cannot reach master {self.host}:{self.port} ({e}); "
+                                   f"retry {attempt}/{CONNECT_RETRIES}")
+                    if attempt == CONNECT_RETRIES:
+                        sys.exit("giving up: master unreachable")
+                elif attempt % 15 == 1:            # --loop waits for the master indefinitely
+                    log(self.name, f"waiting for master {self.host}:{self.port} ({e})")
                 time.sleep(CONNECT_DELAY)
-        sys.exit("giving up: master unreachable")
 
     # threads
 
-    def heartbeat_loop(self):
-        while not self.stop.wait(HEARTBEAT_INTERVAL):
+    def heartbeat_loop(self, stop):
+        while not stop.wait(HEARTBEAT_INTERVAL):
             try:
                 self.send({"type": "HEARTBEAT"})
             except OSError:
-                self.stop.set()
+                stop.set()
 
     def result_loop(self):
         while True:
@@ -165,13 +179,15 @@ class WorkerNode:
                 return
             if self.frozen.is_set():
                 continue                       # simulated freeze: results are silently dropped
-            filename, text, elapsed_ms, pid = item
+            session, filename, text, elapsed_ms, pid = item
+            if session != self.session:
+                continue                       # image from an earlier run (--loop); that run is over
             try:
                 self.send({"type": "RESULT", "filename": filename, "text": text,
                            "proc_ms": round(elapsed_ms, 2), "pid": pid})
             except OSError:
-                self.stop.set()
-                return
+                self.stop.set()                # the main thread sees the lost connection
+                continue
             self.done_count += 1
             log(self.name, f"{filename} -> {text!r} ({elapsed_ms:.0f} ms, pid {pid})")
             if self.fail_after is not None and self.done_count == self.fail_after:
@@ -194,40 +210,69 @@ class WorkerNode:
                            daemon=True)
             p.start()
             self.processes.append(p)
-
-        self.sock = self.connect()
-        # One queued image per process on top of the one being processed, so a process
-        # never sits idle waiting for the network round trip.
-        slots = self.n_workers * 2
-        self.send({"type": "HELLO", "node": self.name, "n_workers": self.n_workers, "slots": slots})
-        log(self.name, f"connected to master {self.host}:{self.port} with {self.n_workers} OCR process(es)")
-
-        threading.Thread(target=self.heartbeat_loop, daemon=True).start()
         self.forwarder = threading.Thread(target=self.result_loop, daemon=True)
         self.forwarder.start()
 
-        received = 0
         interrupted = False
         try:
-            while not self.stop.is_set():
-                msg = recv_msg(self.sock)
-                kind = msg.get("type")
-                if kind == "TASK":
-                    received += 1
-                    self.task_queue.put((msg["filename"], base64.b64decode(msg["data"])))
-                elif kind == "WELCOME":
-                    self.name = f"{self.name}#{msg.get('node_id')}"
-                elif kind == "SHUTDOWN":
-                    log(self.name, "SHUTDOWN received from master")
+            while True:
+                self.serve_once()
+                if not self.loop:
                     break
-        except (OSError, ValueError) as e:
-            log(self.name, f"lost connection to master: {e}")
+                time.sleep(CONNECT_DELAY)      # --loop: rejoin for the master's next run
         except KeyboardInterrupt:
             log(self.name, "interrupted")
             interrupted = True
 
         self.stop.set()
-        self.close(received, interrupted)
+        self.close(self.received, interrupted)
+
+    def serve_once(self):
+        """One connection to the master, from HELLO until SHUTDOWN or a lost connection."""
+        self.session += 1
+        self.name = self.hostname
+        self.stop = threading.Event()
+        self.sock = self.connect()
+        # One queued image per process on top of the one being processed, so a process
+        # never sits idle waiting for the network round trip.
+        slots = self.n_workers * 2
+        threading.Thread(target=self.heartbeat_loop, args=(self.stop,), daemon=True).start()
+
+        welcomed = False
+        try:
+            self.send({"type": "HELLO", "node": self.hostname, "n_workers": self.n_workers,
+                       "slots": slots})
+            while not self.stop.is_set():
+                msg = recv_msg(self.sock)
+                kind = msg.get("type")
+                if kind == "TASK":
+                    self.received += 1
+                    self.task_queue.put((self.session, msg["filename"], base64.b64decode(msg["data"])))
+                elif kind == "WELCOME":
+                    welcomed = True
+                    self.name = f"{self.hostname}#{msg.get('node_id')}"
+                    log(self.name, f"connected to master {self.host}:{self.port} "
+                                   f"with {self.n_workers} OCR process(es)")
+                elif kind == "SHUTDOWN":
+                    log(self.name, "SHUTDOWN received from master")
+                    break
+        except (OSError, ValueError) as e:
+            # With --loop, a connection that closes before WELCOME just means no master is
+            # running yet (e.g. through an SSH relay), so it is not worth a log line.
+            if welcomed or not self.loop:
+                log(self.name, f"lost connection to master: {e}")
+        finally:
+            self.stop.set()
+            if self.loop:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                try:                           # images left from this run are not needed again
+                    while True:
+                        self.task_queue.get_nowait()
+                except queue.Empty:
+                    pass
 
     def close(self, received, interrupted=False):
         # If the OCR processes stop with images still queued, don't wait at exit for those
@@ -235,7 +280,8 @@ class WorkerNode:
         self.task_queue.cancel_join_thread()
         self.result_queue.cancel_join_thread()
         if interrupted:
-            self.sock.close()                  # first, so the master reassigns our images at once
+            if self.sock is not None:          # None if Ctrl+C came before the first connect
+                self.sock.close()              # first, so the master reassigns our images at once
             for p in self.processes:
                 p.terminate()
         for _ in self.processes:
@@ -246,10 +292,8 @@ class WorkerNode:
                 p.terminate()
         self.result_queue.put(None)
         self.forwarder.join(timeout=2)         # let it finish before the queue is torn down
-        try:
+        if self.sock is not None:
             self.sock.close()
-        except OSError:
-            pass
         log(self.name, f"exiting: {received} image(s) received, {self.done_count} result(s) sent")
 
 
@@ -261,6 +305,8 @@ def main():
     parser.add_argument("--fail-mode", choices=["crash", "freeze"], default="crash")
     parser.add_argument("--delay", type=float, default=0.0,
                         help="(testing) extra seconds to sleep per image, to slow a run down for live demos")
+    parser.add_argument("--loop", action="store_true",
+                        help="keep running after SHUTDOWN and rejoin for the next run (for evaluate.py)")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -272,6 +318,7 @@ def main():
         fail_after=args.fail_after,
         fail_mode=args.fail_mode,
         delay=args.delay,
+        loop=args.loop,
     )
     try:
         node.run()

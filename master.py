@@ -61,7 +61,7 @@ class Node:
 
 
 class Master:
-    def __init__(self, image_dir, port, wait_for=0):
+    def __init__(self, image_dir, port, wait_for=0, max_nodes=None):
         self.image_dir = image_dir
         self.port = port
 
@@ -79,6 +79,7 @@ class Master:
         self.all_done = threading.Event()
         self.wait_for = wait_for     # hold all images until this many nodes have joined
         self.started = wait_for <= 0
+        self.max_nodes = max_nodes   # turn away extra nodes (evaluate.py); None = no limit
 
         self.server = None
         self.start_time = None
@@ -157,15 +158,24 @@ class Master:
 
                 if kind == "HELLO":
                     with self.lock:
-                        node.name = f"{msg.get('node', 'node')}#{node.id}"
-                        node.slots = max(1, int(msg.get("slots", 1)))
-                        node.registered = True
-                        live = len(self.nodes)
                         joined = sum(n.registered for n in self.nodes.values())
-                        starting = not self.started and joined >= self.wait_for
-                        if starting:
-                            self.started = True
-                            self.start_time = time.perf_counter()
+                        full = self.max_nodes is not None and joined >= self.max_nodes
+                        if full:
+                            node.alive = False
+                            self.nodes.pop(node.id, None)
+                        else:
+                            node.name = f"{msg.get('node', 'node')}#{node.id}"
+                            node.slots = max(1, int(msg.get("slots", 1)))
+                            node.registered = True
+                            live = len(self.nodes)
+                            joined += 1
+                            starting = not self.started and joined >= self.wait_for
+                            if starting:
+                                self.started = True
+                                self.start_time = time.perf_counter()
+                    if full:                     # already at max_nodes: this node sits out the run
+                        node.sock.close()
+                        return
                     log(f"{node.name} joined from {node.addr} with {msg.get('n_workers')} "
                         f"worker process(es), {node.slots} slot(s) [{live} node(s) connected]")
                     if starting:
