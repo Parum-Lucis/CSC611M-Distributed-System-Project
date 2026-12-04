@@ -16,14 +16,44 @@ travel over the network.
 ## Architecture
 
 ```
-TODO
+Your PC (Windows)                       Course servers (internal network 10.20.201.0/24)
+
+┌────────────────────────┐
+│ MASTER  py master.py   │
+│ port 5000              │                                               ┌────────────────────────┐
+│                        │            ┌────────────────────────┐         │ server1 · 10.20.201.52 │
+│ dataset: 100 images,   │            │ server0 · 10.20.201.51 │◄── TCP ─┤ WORKER  worker.py      │
+│ stored only here       │            │                        │         │   n_workers processes  │
+│                        │            │ RELAY  sshd, port 5000 │         └────────────────────────┘
+│ pending → in progress  │            │   forwards each worker │
+│         → completed    │ SSH tunnel │   connection through   │
+│ (one lock guards all)  │◄══════════►│   the tunnel to the PC │
+│                        │opened by PC│                        │
+│ threads: accept,       │ port 20307 │ WORKER  worker.py      │         ┌────────────────────────┐
+│   monitor, 1 per node  │            │   n_workers processes  │         │ server2 · 10.20.201.53 │
+│                        │            │   (uses its own relay) │◄── TCP ─┤ WORKER  worker.py      │
+│ writes the CSV, prints │            └────────────────────────┘         │   n_workers processes  │
+│ time and recall        │                                               └────────────────────────┘
+└────────────────────────┘
+
+Every worker connects to master_host=10.20.201.51, master_port=5000 (server0's relay port).
+
+worker → master   HELLO (join; slots = 2 × n_workers) · RESULT (OCR text) · HEARTBEAT every 2 s
+master → worker   WELCOME · TASK (one image's bytes) · SHUTDOWN (all images done)
 ```
+
+**Deployment.** The master runs on a Windows PC and the workers on the three course servers.
+The servers can't open connections to the PC, which is behind a home router, so the PC opens
+an SSH tunnel to server0 (`ssh -R 0.0.0.0:5000:127.0.0.1:5000`). server0's SSH server then
+listens on port 5000 of the internal network and passes each worker's connection through the
+tunnel to the master. server0 also runs a worker of its own. The relay only forwards bytes:
+the master still does all the scheduling, and the dataset exists only on the PC.
 
 **Master.** Lists the images in `image_dir` and puts them all in *pending*. For every worker
 node that connects, it starts a handler thread. Each node advertises a number of *slots*
 (`2 × n_workers`: one image being processed plus one queued per process). 
 The master sends an image — its raw file bytes, base64 in JSON — whenever a node has a free slot, 
-it to *in progress*. Each `RESULT` moves an image to *completed* and frees a slot. 
+moving it to *in progress*. Each `RESULT` moves an image to *completed* and frees a slot. 
 When all images are completed, the master sends `SHUTDOWN` to every node, 
 writes `distributed_ocr_results.csv`, prints the timing, the per-node split and the character recall 
 (if `labels.txt` is in `image_dir`), and exits.
@@ -77,7 +107,8 @@ port=5000
 ```
 python master.py
 ```
-Allow inbound TCP on the port (e.g. Windows Firewall).
+Allow inbound TCP on the port (e.g. Windows Firewall). This isn't needed when the workers
+come in through the SSH tunnel, because the tunnel delivers their connections locally.
 
 **Each worker machine** — needs only `worker.py`, `common.py` and `worker_config.txt`
 (no dataset). Point `master_host` at the master's IP:
