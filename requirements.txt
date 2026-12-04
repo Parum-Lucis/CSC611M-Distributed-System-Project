@@ -1,0 +1,4 @@
+# Worker nodes (preprocessing + OCR). The master node needs only the standard library.
+pillow
+pytesseract
+
