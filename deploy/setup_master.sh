@@ -5,15 +5,21 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-sudo apt-get update
-sudo apt-get install -y python3 netcat-openbsd
+# Root logins (common on containers and course servers) often have no sudo installed.
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+# No interactive prompts from apt (e.g. Ubuntu's "restart services?" dialog).
+APT="$SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get"
+
+$APT update
+$APT install -y python3 netcat-openbsd
 
 image_dir=$(grep -E '^image_dir=' master_config.txt | cut -d= -f2- | tr -d '\r')
 port=$(grep -E '^port=' master_config.txt | cut -d= -f2- | tr -d '\r')
 
 # Open the port only if the VM's own firewall is turned on (ufw is off by default on Ubuntu).
-if command -v ufw >/dev/null 2>&1 && sudo ufw status | grep -q "Status: active"; then
-    sudo ufw allow "${port}/tcp"
+if command -v ufw >/dev/null 2>&1 && $SUDO ufw status | grep -q "Status: active"; then
+    $SUDO ufw allow "${port}/tcp"
     echo "ufw: opened ${port}/tcp"
 fi
 

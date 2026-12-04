@@ -6,8 +6,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-sudo apt-get update
-sudo apt-get install -y python3 python3-venv tesseract-ocr tesseract-ocr-eng netcat-openbsd
+# Root logins (common on containers and course servers) often have no sudo installed.
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+# No interactive prompts from apt (e.g. Ubuntu's "restart services?" dialog).
+APT="$SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get"
+
+$APT update
+$APT install -y python3 python3-venv tesseract-ocr tesseract-ocr-eng netcat-openbsd
 
 python3 -m venv .venv
 .venv/bin/pip install --upgrade pip

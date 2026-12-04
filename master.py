@@ -2,6 +2,10 @@
 Master node of the distributed OCR pipeline.
 
     python master.py [--config master_config.txt] [--output distributed_ocr_results.csv]
+                     [--wait-for N]
+
+--wait-for N holds every image until N worker nodes have joined, so they all start working
+at the same moment, and the reported time starts then instead of when the master started.
 
 The master owns the images. It reads master_config.txt (image_dir, port), listens for worker
 nodes, sends each image's bytes over TCP, and collects the OCR text that comes back.
@@ -57,7 +61,7 @@ class Node:
 
 
 class Master:
-    def __init__(self, image_dir, port):
+    def __init__(self, image_dir, port, wait_for=0):
         self.image_dir = image_dir
         self.port = port
 
@@ -73,6 +77,8 @@ class Master:
         self.reassigned = 0
         self.failed_nodes = 0
         self.all_done = threading.Event()
+        self.wait_for = wait_for     # hold all images until this many nodes have joined
+        self.started = wait_for <= 0
 
         self.server = None
         self.start_time = None
@@ -82,6 +88,8 @@ class Master:
     def _assign_locked(self):
         """to Pair pending images with free node slots. Caller holds self.lock. """
         assignments = []
+        if not self.started:
+            return assignments                # still waiting for --wait-for nodes
         while self.pending:
             candidates = [n for n in self.nodes.values() if n.registered and n.slots > 0]
             if not candidates:
@@ -153,8 +161,17 @@ class Master:
                         node.slots = max(1, int(msg.get("slots", 1)))
                         node.registered = True
                         live = len(self.nodes)
+                        joined = sum(n.registered for n in self.nodes.values())
+                        starting = not self.started and joined >= self.wait_for
+                        if starting:
+                            self.started = True
+                            self.start_time = time.perf_counter()
                     log(f"{node.name} joined from {node.addr} with {msg.get('n_workers')} "
                         f"worker process(es), {node.slots} slot(s) [{live} node(s) connected]")
+                    if starting:
+                        log(f"{joined} node(s) joined; starting the run on all of them now")
+                    elif not self.started:
+                        log(f"waiting for {self.wait_for - joined} more node(s) before starting")
                     node.send({"type": "WELCOME", "node_id": node.id})
                     self.dispatch()
 
@@ -227,7 +244,8 @@ class Master:
                 last_report = now
 
     def status_line(self):
-        return (f"pending={len(self.pending)} in_progress={len(self.in_progress)} "
+        waiting = "" if self.started else f"waiting for {self.wait_for} node(s) to join; "
+        return (f"{waiting}pending={len(self.pending)} in_progress={len(self.in_progress)} "
                 f"completed={len(self.completed)}/{self.total} nodes={len(self.nodes)}")
 
     # main
@@ -244,7 +262,10 @@ class Master:
             self.server.close()
             return 0.0
 
-        self.start_time = time.perf_counter()
+        if self.started:                         # no --wait-for: the clock starts now
+            self.start_time = time.perf_counter()
+        else:
+            log(f"waiting for {self.wait_for} worker node(s) to join before starting")
         threading.Thread(target=self.accept_loop, daemon=True).start()
         threading.Thread(target=self.monitor_loop, daemon=True).start()
 
@@ -254,7 +275,7 @@ class Master:
             reason = "all images processed"
         except KeyboardInterrupt:
             reason = "interrupted"
-        elapsed = time.perf_counter() - self.start_time
+        elapsed = time.perf_counter() - self.start_time if self.start_time else 0.0
 
         self.shutdown_nodes(reason)
         return elapsed
@@ -319,6 +340,8 @@ def main():
     parser = argparse.ArgumentParser(description="Distributed OCR master node")
     parser.add_argument("--config", default="master_config.txt")
     parser.add_argument("--output", default="distributed_ocr_results.csv")
+    parser.add_argument("--wait-for", type=int, default=0, metavar="N",
+                        help="hold all images until N worker nodes have joined, so they start together")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -327,7 +350,7 @@ def main():
     if not os.path.isdir(image_dir):
         sys.exit(f"image_dir not found: {image_dir}")
 
-    master = Master(image_dir, port)
+    master = Master(image_dir, port, args.wait_for)
     elapsed = master.run()
     master.write_csv(args.output)
 

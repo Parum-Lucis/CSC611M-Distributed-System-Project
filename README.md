@@ -90,6 +90,8 @@ n_workers=2
 python worker.py
 ```
 Workers can start before or after the master; they retry for about a minute.
+Add `--wait-for N` to the master to hold all images until N workers have joined, so they
+all start at the same moment and the reported time starts then.
 
 ## Testing fault tolerance
 
